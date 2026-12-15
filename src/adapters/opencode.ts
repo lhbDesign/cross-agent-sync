@@ -4,6 +4,7 @@ import { HOME, cleanUserText, exists, gitRoot, isInjected, parseDataUrl, plain, 
 import { lit, openSqlite, type Db } from '../sqlite'
 import { sessionTitle } from './title'
 import { normalizeUsage } from './usage'
+import { listV2, readV2 } from './opencode-v2'
 
 /**
  * OpenCode：~/.local/share/opencode/opencode.db（SQLite）
@@ -15,7 +16,7 @@ import { normalizeUsage } from './usage'
  * 图片：part.data = { type:'file', mime:'image/png', filename:'clipboard', url:'data:image/png;base64,...' }
  */
 /** 数据源可用 ASS_OPENCODE_DB 覆盖 */
-const DB_FILE = process.env.ASS_OPENCODE_DB || path.join(HOME, '.local', 'share', 'opencode', 'opencode.db')
+const DB_FILE = process.env.ASS_OPENCODE_DB || path.join(process.env.XDG_DATA_HOME || path.join(HOME, '.local', 'share'), 'opencode', 'opencode.db')
 
 let cachedDb: Db | null = null
 let cachedReason: string | null = null
@@ -31,13 +32,43 @@ function db(): Db | null {
   return null
 }
 
+let cachedTables: Set<string> | undefined
+
+function schema(d: Db): Set<string> {
+  if (cachedTables) return cachedTables
+  const tables = new Set(d.query<{ name: string }>(
+    "select name from sqlite_master where type in ('table', 'view')",
+  ).map(({ name }) => name))
+  // Don't cache a failed/empty probe: a busy DB or one being initialized can recover.
+  if (hasV1(tables) || hasV2(tables)) cachedTables = tables
+  return tables
+}
+
+const hasV1 = (tables: Set<string>) => ['session', 'message', 'part', 'project'].every((name) => tables.has(name))
+const hasV2 = (tables: Set<string>) => ['session_v2', 'session_message'].every((name) => tables.has(name))
+
 function available(): boolean {
-  return exists(DB_FILE) && db() !== null
+  if (!exists(DB_FILE)) return false
+  const d = db()
+  if (!d) return false
+  const tables = schema(d)
+  const supported = hasV1(tables) || hasV2(tables)
+  cachedReason = supported ? null : '无法识别 OpenCode 会话数据库结构（需要 V1 或 V2 会话表）'
+  return supported
 }
 
 function list(_opts: ListOptions, _ctx: AdapterCtx): SessionMeta[] {
   const d = db()
   if (!d) return []
+  const tables = schema(d)
+  const v2 = hasV2(tables) ? listV2(d, tables, DB_FILE) : []
+  if (!hasV1(tables)) return v2
+  const seen = new Set(v2.map(({ id }) => id))
+  return [...v2, ...listV1(d).filter(({ id }) => !seen.has(id))]
+    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+}
+
+function listV1(d: Db): SessionMeta[] {
   const rows = d.query<{
     id: string
     title: string
@@ -152,6 +183,12 @@ function read(meta: SessionMeta, opts: ReadOptions = {}): Turn[] {
   const d = db()
   if (!d) return []
   const id = meta.id.replace(/^opencode:/, '')
+  const tables = schema(d)
+  if (hasV2(tables) && (meta.extra?.openCodeSchema === 2 ||
+    d.query<{ id: string }>(`select id from session_v2 where id = ${lit(id)}`).length)) {
+    return readV2(d, tables, id, opts)
+  }
+  if (!hasV1(tables)) return []
   const limitSql = opts.tail ? ` limit ${Number(opts.tail)}` : ''
   // 取最后 N 条消息：先按时间倒序取，再翻回来
   const msgs = d.query<{ id: string; data: string; t: number }>(
@@ -219,5 +256,5 @@ export const opencodeAdapter: Adapter = {
   sources: () => [DB_FILE],
   list,
   read,
-  hint: cachedReason ?? undefined,
+  get hint() { return cachedReason ?? undefined },
 }
